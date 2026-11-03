@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import struct
 import sys
 import tempfile
 import types
@@ -90,6 +91,7 @@ class PluginSettingsTests(unittest.TestCase):
         with mock.patch("main.glob.glob", side_effect=[
             ["/sys/bus/iio/devices/iio:device4"],
             [],
+            [],
         ]), mock.patch("main.os.path.isfile", side_effect=lambda path: not path.endswith("_z_raw")):
             self.assertIsNone(self.plugin.find_sensor())
 
@@ -97,6 +99,35 @@ class PluginSettingsTests(unittest.TestCase):
         with mock.patch("main.glob.glob", return_value=[]):
             self.assertIsNone(self.plugin.find_sensor())
         self.assertFalse(asyncio.run(self.plugin.calibrate()))
+
+    def test_deck_imu_report_is_parsed_like_the_kernel_driver(self):
+        report = bytearray(64)
+        report[0], report[1], report[2] = 1, 0, 9
+        struct.pack_into("<hhh", report, 24, 1200, -300, -800)
+        self.assertEqual(Plugin.parse_deck_imu_report(bytes(report)), (1200.0, -800.0, 300.0))
+
+    def test_deck_imu_report_ignores_other_reports(self):
+        report = bytearray(64)
+        report[0], report[1], report[2] = 1, 0, 1
+        self.assertIsNone(Plugin.parse_deck_imu_report(bytes(report)))
+        self.assertIsNone(Plugin.parse_deck_imu_report(b"\x01\x00\x09"))
+
+    def test_steam_deck_is_detected_through_hidraw(self):
+        uevent = "DRIVER=hid-generic\nHID_ID=0003:000028DE:00001205\nHID_NAME=Valve Software Steam Deck Controller\n"
+        with mock.patch("main.glob.glob", side_effect=[
+            [],
+            [],
+            ["/sys/class/hidraw/hidraw3/device/uevent"],
+        ]), mock.patch("builtins.open", mock.mock_open(read_data=uevent)):
+            sensor = self.plugin.find_sensor()
+        self.assertEqual(sensor["type"], "hidraw")
+        self.assertEqual(sensor["paths"], ["/dev/hidraw3"])
+
+    def test_uninstall_removes_saved_settings(self):
+        asyncio.run(self.plugin.set_settings({"enabled": True}))
+        self.assertTrue(os.path.exists(self.plugin.settings_path))
+        asyncio.run(self.plugin._uninstall())
+        self.assertFalse(os.path.exists(self.plugin.settings_path))
 
 
 if __name__ == "__main__":

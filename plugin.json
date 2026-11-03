@@ -1,12 +1,12 @@
 {
   "name": "Deckamine",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "ElYarim",
   "flags": [],
   "api_version": 1,
   "publish": {
-    "tags": ["accessibility", "motion", "utility", "rog-ally"],
-    "description": "Animated edge dots respond to motion on SteamOS and Linux handhelds and may help reduce motion discomfort while gaming in vehicles.",
+    "tags": ["accessibility", "motion", "utility", "steam-deck", "rog-ally"],
+    "description": "Animated edge dots respond to motion on Steam Deck (LCD/OLED) and Linux handhelds with an accelerometer (ROG Ally, Legion Go, Ayaneo) and may help reduce motion discomfort while gaming in vehicles.",
     "image": "https://raw.githubusercontent.com/elyarim/deckamine/main/assets/banner.png"
   }
 }

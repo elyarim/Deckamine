@@ -7,6 +7,13 @@ import struct
 import asyncio
 import decky
 
+STEAM_DECK_HID_ID = "0003:000028DE:00001205"
+DECK_REPORT_SIZE = 64
+DECK_STATE_REPORT_TYPE = 0x09
+# Accelerometer offsets in the Deck state report (same layout as the kernel hid-steam driver).
+DECK_ACCEL_OFFSET = 24
+
+
 class Plugin:
     SETTINGS_RANGES = {
         "sensitivity": (1.0, 10.0),
@@ -21,7 +28,8 @@ class Plugin:
         self.loop = None
         self.task = None
         self.evdev_fd = -1
-        
+        self.hidraw_fds = []
+
         self.enabled = False
         self.sensitivity = 5.0
         self.deadzone = 200.0
@@ -74,18 +82,80 @@ class Plugin:
             except Exception as e:
                 decky.logger.error(f"[Deckamine] Error explorando evdev {name_path}: {e}")
 
-        decky.logger.error("[Deckamine] No se encontró un acelerómetro IIO o evdev compatible")
+        # The Steam Deck IMU lives in the controller and is only reachable through hidraw.
+        deck_paths = self.find_deck_hidraw()
+        if deck_paths:
+            decky.logger.info(f"[Deckamine] Steam Deck IMU (hidraw) candidates: {deck_paths}")
+            return {"type": "hidraw", "path": deck_paths[0], "paths": deck_paths, "name": "Steam Deck IMU"}
+
+        decky.logger.error("[Deckamine] No se encontró un acelerómetro IIO, evdev o hidraw compatible")
         return None
+
+    def find_deck_hidraw(self):
+        paths = []
+        for uevent in sorted(glob.glob("/sys/class/hidraw/hidraw*/device/uevent")):
+            try:
+                with open(uevent, "r") as f:
+                    content = f.read().upper()
+                if f"HID_ID={STEAM_DECK_HID_ID}" in content:
+                    node = os.path.basename(os.path.dirname(os.path.dirname(uevent)))
+                    paths.append(f"/dev/{node}")
+            except Exception as e:
+                decky.logger.error(f"[Deckamine] Error explorando hidraw {uevent}: {e}")
+        return paths
+
+    @staticmethod
+    def parse_deck_imu_report(data):
+        if (
+            len(data) != DECK_REPORT_SIZE
+            or data[0] != 1
+            or data[1] != 0
+            or data[2] != DECK_STATE_REPORT_TYPE
+        ):
+            return None
+        ax, az, ay = struct.unpack_from("<hhh", data, DECK_ACCEL_OFFSET)
+        return float(ax), float(ay), float(-az)
+
+    def _open_hidraw(self):
+        for path in self.sensor_info["paths"]:
+            try:
+                self.hidraw_fds.append(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+            except OSError as e:
+                decky.logger.error(f"[Deckamine] Error abriendo hidraw {path}: {e}")
+        if not self.hidraw_fds:
+            raise OSError("Could not open the Steam Deck controller device (permission denied?)")
+
+    def _close_hidraw(self):
+        for fd in self.hidraw_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.hidraw_fds = []
+
+    def _read_deck_imu(self):
+        # Several hidraw nodes share the Deck's ID; only the controller one emits state reports.
+        latest = None
+        for fd in self.hidraw_fds:
+            for _ in range(64):
+                try:
+                    data = os.read(fd, DECK_REPORT_SIZE)
+                except BlockingIOError:
+                    break
+                frame = self.parse_deck_imu_report(data)
+                if frame is not None:
+                    latest = frame
+        return latest
 
     async def _main(self):
         self.loop = asyncio.get_event_loop()
         self._load_settings()
         self.sensor_info = self.find_sensor()
         if self.sensor_info is None:
-            await self._set_sensor_status("unavailable", "No se detectó un acelerómetro compatible.")
+            await self._set_sensor_status("unavailable", "No compatible motion sensor detected.")
             return
         decky.logger.info(f"[Deckamine] Iniciando servicio ({self.sensor_info['type']}) en: {self.sensor_info['path']}")
-        await self._set_sensor_status("starting", "Esperando las primeras lecturas del acelerómetro.")
+        await self._set_sensor_status("starting", "Waiting for the first sensor readings.")
         self.running = True
         self.task = self.loop.create_task(self.motion_loop())
 
@@ -105,7 +175,7 @@ class Plugin:
             with open(self.settings_path, "r") as settings_file:
                 settings = json.load(settings_file)
             if not isinstance(settings, dict):
-                raise ValueError("El archivo de ajustes debe contener un objeto JSON")
+                raise ValueError("The settings file must contain a JSON object")
             self._apply_settings(settings)
             decky.logger.info("[Deckamine] Ajustes persistentes cargados")
         except FileNotFoundError:
@@ -119,37 +189,37 @@ class Plugin:
 
     def _validate_settings(self, settings):
         if not isinstance(settings, dict):
-            raise ValueError("Los ajustes deben enviarse como un objeto")
+            raise ValueError("Settings must be sent as an object")
 
         updated = self.get_settings_sync()
         for key in ("enabled", "invert_x", "invert_y"):
             if key in settings:
                 if type(settings[key]) is not bool:
-                    raise ValueError(f"{key} debe ser verdadero o falso")
+                    raise ValueError(f"{key} must be true or false")
                 updated[key] = settings[key]
 
         for key in ("sensitivity", "deadzone", "dot_opacity"):
             if key in settings:
                 value = settings[key]
                 if isinstance(value, bool) or not isinstance(value, (int, float)):
-                    raise ValueError(f"{key} debe ser un número")
+                    raise ValueError(f"{key} must be a number")
                 value = float(value)
                 minimum, maximum = self.SETTINGS_RANGES[key]
                 if not math.isfinite(value) or not minimum <= value <= maximum:
-                    raise ValueError(f"{key} debe estar entre {minimum} y {maximum}")
+                    raise ValueError(f"{key} must be between {minimum} and {maximum}")
                 updated[key] = value
 
         if "dot_size" in settings:
             value = settings["dot_size"]
             minimum, maximum = self.SETTINGS_RANGES["dot_size"]
             if type(value) is not int or not minimum <= value <= maximum:
-                raise ValueError(f"dot_size debe ser un entero entre {minimum} y {maximum}")
+                raise ValueError(f"dot_size must be an integer between {minimum} and {maximum}")
             updated["dot_size"] = value
 
         if "dot_color" in settings:
             value = settings["dot_color"]
             if not isinstance(value, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
-                raise ValueError("dot_color debe ser un color hexadecimal de seis dígitos")
+                raise ValueError("dot_color must be a six-digit hex color")
             updated["dot_color"] = value.lower()
 
         return updated
@@ -200,14 +270,25 @@ class Plugin:
             except Exception:
                 pass
             self.evdev_fd = -1
+        self._close_hidraw()
         decky.logger.info("[Deckamine] Servicio detenido exitosamente")
+
+    async def _uninstall(self):
+        for path in (self.settings_path, self.settings_path + ".tmp"):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                decky.logger.error(f"[Deckamine] No se pudo borrar {path}: {e}")
 
     async def motion_loop(self):
         if self.sensor_info is None:
-            await self._set_sensor_status("unavailable", "No se detectó un acelerómetro compatible.")
+            await self._set_sensor_status("unavailable", "No compatible motion sensor detected.")
             return
 
         is_iio = self.sensor_info["type"] == "iio"
+        is_hidraw = self.sensor_info["type"] == "hidraw"
         rx, ry, rz = 0.0, 0.0, 0.0
 
         raw_x_file = ""
@@ -222,7 +303,7 @@ class Plugin:
             raw_x_file = os.path.join(self.sensor_info["path"], "in_accel_x_raw")
             raw_y_file = os.path.join(self.sensor_info["path"], "in_accel_y_raw")
             raw_z_file = os.path.join(self.sensor_info["path"], "in_accel_z_raw")
-        else:
+        elif not is_hidraw:
             try:
                 self.evdev_fd = os.open(self.sensor_info["path"], os.O_RDONLY | os.O_NONBLOCK)
             except Exception as e:
@@ -230,11 +311,19 @@ class Plugin:
 
         while self.running:
             try:
-                if is_iio:
+                if is_hidraw:
+                    if not self.hidraw_fds:
+                        self._open_hidraw()
+                    frame = self._read_deck_imu()
+                    if frame is None:
+                        await asyncio.sleep(0.033)
+                        continue
+                    rx, ry, rz = frame
+                elif is_iio:
                     channels = (raw_x_file, raw_y_file, raw_z_file)
                     missing = [path for path in channels if not os.path.isfile(path)]
                     if missing:
-                        raise OSError(f"Falta un canal del acelerómetro: {missing[0]}")
+                        raise OSError(f"Missing accelerometer channel: {missing[0]}")
                     with open(raw_x_file, "r") as fx, open(raw_y_file, "r") as fy, open(raw_z_file, "r") as fz:
                         rx = float(fx.read().strip())
                         ry = float(fy.read().strip())
@@ -245,7 +334,7 @@ class Plugin:
                             self.evdev_fd = os.open(self.sensor_info["path"], os.O_RDONLY | os.O_NONBLOCK)
                             seen_axes.clear()
                         except OSError as e:
-                            await self._set_sensor_status("error", f"No se pudo abrir el sensor: {e}")
+                            await self._set_sensor_status("error", f"Could not open the sensor: {e}")
                             await asyncio.sleep(1.0)
                             continue
 
@@ -255,7 +344,7 @@ class Plugin:
                             os.close(self.evdev_fd)
                             self.evdev_fd = -1
                             seen_axes.clear()
-                            raise OSError("El dispositivo del sensor se desconectó")
+                            raise OSError("The sensor device was disconnected")
                         for offset in range(0, len(data) - event_sz + 1, event_sz):
                             _, _, ev_type, ev_code, ev_val = struct.unpack_from(event_fmt, data, offset)
                             if ev_type == 3:
@@ -341,7 +430,8 @@ class Plugin:
                 if error != last_sensor_error:
                     decky.logger.error(f"[Deckamine] Error leyendo el sensor: {error}")
                     last_sensor_error = error
-                await self._set_sensor_status("error", f"No se pudo leer el sensor: {error}")
+                self._close_hidraw()
+                await self._set_sensor_status("error", f"Could not read the sensor: {error}")
                 await decky.emit("deckamine_motion", {
                     "x": 0.0,
                     "y": 0.0,

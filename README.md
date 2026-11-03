@@ -20,7 +20,9 @@ By displaying subtle, animated dots along the screen edges that respond to devic
 ## ✨ Features
 
 - **In-Game Overlay Persistence:** Leverages GameScope's composition state pipeline to remain pinned and visible while playing any game, without disappearing when closing the Decky menu.
-- **Hardware IMU Integration:** Reads directly from the onboard Linux Industrial I/O (`/sys/bus/iio/devices/`) sensors (such as Bosch BMI323) with a continuous exponential moving average (EMA) filter.
+- **Hardware IMU Integration:** Reads the motion sensor of the device with a continuous exponential moving average (EMA) filter. Supported sources: Linux Industrial I/O accelerometers (`/sys/bus/iio/devices/`, e.g. Bosch BMI323 on ROG Ally / Legion Go / Ayaneo), evdev motion devices, and the Steam Deck (LCD & OLED) controller IMU through its `hidraw` state reports.
+- **Localized UI:** English by default, Spanish when the system language is Spanish.
+- **Settings applied at startup:** saved settings (including "enabled") are loaded when the plugin starts, without opening the panel; they are removed when the plugin is uninstalled.
 - **Spring-Damper Physics Engine:** Simulates realistic physical inertia at native display refresh rates (60 Hz / 120 Hz) using `requestAnimationFrame`.
 - **Zero Impact on Gaming Performance:**
   - Direct imperative DOM transforms.
@@ -45,7 +47,8 @@ By displaying subtle, animated dots along the screen edges that respond to devic
 Deckamine was designed adhering to the highest security standards:
 - **100% Offline:** No network requests, zero telemetry, no external connections.
 - **No Input Interception:** Uses `pointer-events: none` on the overlay, guaranteeing all touches, gamepad inputs, and clicks pass directly to the game.
-- **Read-Only Hardware Access:** Only reads accelerometer raw files from `/sys/bus/iio/devices/`. No root commands or privileged execution.
+- **Read-Only Hardware Access:** Only reads accelerometer data (IIO raw files, evdev motion devices, and the Steam Deck controller's `hidraw` input reports). It never writes to or sends commands to any device.
+- **Performance note:** while enabled it asks GameScope to keep a minimum composition state so the overlay stays visible over games; this can add a small rendering cost.
 - **Safe Codebase:** No `eval()`, no `subprocess`, no dynamic shell execution.
 
 ---
