@@ -21,7 +21,7 @@ decky_stub.emit = _emit
 sys.modules["decky"] = decky_stub
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from main import Plugin
+from main import IDENTITY_MATRIX, UNITS_PER_G, Plugin, parse_mount_matrix
 
 
 class PluginSettingsTests(unittest.TestCase):
@@ -97,6 +97,64 @@ class PluginSettingsTests(unittest.TestCase):
         with mock.patch("main.glob.glob", return_value=[]):
             self.assertIsNone(self.plugin.find_sensor())
         self.assertFalse(asyncio.run(self.plugin.calibrate()))
+
+
+class MotionPhysicsTests(unittest.TestCase):
+    GRAVITY = (0.0, 0.0, UNITS_PER_G)
+
+    def setUp(self):
+        self.plugin = Plugin()
+        self.plugin.enabled = True
+        self.plugin.deadzone = 100.0
+
+    def run_samples(self, sample, seconds, dt=0.033):
+        offsets = (0.0, 0.0)
+        for _ in range(int(seconds / dt)):
+            offsets = self.plugin._compute_offsets(sample, dt)
+        return offsets
+
+    def test_resting_and_tilting_slowly_do_not_move_dots(self):
+        self.assertEqual(self.run_samples(self.GRAVITY, 2), (0.0, 0.0))
+        for step in range(60):
+            tilt = step * 3.0
+            offsets = self.plugin._compute_offsets((tilt, 0.0, UNITS_PER_G), 0.033)
+        self.assertLess(abs(offsets[0]), 3.0)
+
+    def test_acceleration_moves_dots_opposite_and_returns_at_constant_speed(self):
+        self.run_samples(self.GRAVITY, 3)
+        pushed = self.run_samples((1200.0, 0.0, UNITS_PER_G), 0.6)
+        self.assertLess(pushed[0], -10.0)
+        self.assertEqual(pushed[1], 0.0)
+        settled = self.run_samples(self.GRAVITY, 12)
+        self.assertLess(abs(settled[0]), 0.5)
+
+    def test_sensor_y_up_maps_to_screen_y_down(self):
+        self.run_samples(self.GRAVITY, 3)
+        offsets = self.run_samples((0.0, 1200.0, UNITS_PER_G), 0.6)
+        self.assertGreater(offsets[1], 10.0)
+
+    def test_offset_is_bounded_and_invert_flips_direction(self):
+        self.run_samples(self.GRAVITY, 3)
+        hard = self.run_samples((40000.0, 0.0, UNITS_PER_G), 1.0)
+        self.assertGreaterEqual(hard[0], -42.0)
+        self.plugin.filter.reset()
+        self.plugin.invert_x = True
+        self.run_samples(self.GRAVITY, 3)
+        self.assertGreater(self.run_samples((1200.0, 0.0, UNITS_PER_G), 0.6)[0], 10.0)
+
+    def test_unknown_units_are_normalized_with_gravity(self):
+        raw_g = 16384.0
+        self.plugin.filter.reset()
+        for _ in range(100):
+            self.plugin._compute_offsets((0.0, 0.0, raw_g), 0.033, auto_scale=True)
+        offsets = (0.0, 0.0)
+        for _ in range(18):
+            offsets = self.plugin._compute_offsets((raw_g * 0.3, 0.0, raw_g), 0.033, auto_scale=True)
+        self.assertLess(offsets[0], -10.0)
+
+    def test_mount_matrix_parsing(self):
+        self.assertEqual(parse_mount_matrix("1, 0, 0; 0, -1, 0; 0, 0, -1")[1][1], -1.0)
+        self.assertEqual(parse_mount_matrix("garbage"), IDENTITY_MATRIX)
 
 
 if __name__ == "__main__":

@@ -9,5 +9,5 @@ export type DeckamineSettings = {
   dot_opacity: number;
 };
 
-export type SensorStatus = { status: string; message: string | null; sensor: string | null };
+export type SensorStatus = { status: string; message: string | null; sensor: string | null; code?: string | null };
 export type MotionEvent = { x: number; y: number; active: boolean };

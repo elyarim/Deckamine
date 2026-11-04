@@ -1,11 +1,11 @@
 {
   "name": "Deckamine",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "ElYarim",
   "flags": [],
   "api_version": 1,
   "publish": {
-    "tags": ["accessibility", "motion", "utility", "rog-ally"],
+    "tags": ["accessibility", "motion", "utility", "rog-ally", "steam-deck"],
     "description": "Animated edge dots respond to motion on SteamOS and Linux handhelds and may help reduce motion discomfort while gaming in vehicles.",
     "image": "https://raw.githubusercontent.com/elyarim/deckamine/main/assets/banner.png"
   }

@@ -4,8 +4,76 @@ import json
 import math
 import re
 import struct
+import time
 import asyncio
 import decky
+
+GRAVITY_MS2 = 9.80665
+# Internal acceleration unit: 1/4096 g, so the slider ranges are device independent.
+UNITS_PER_G = 4096.0
+IDENTITY_MATRIX = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+MAX_OFFSET = 42.0
+
+
+def parse_mount_matrix(text):
+    try:
+        rows = tuple(tuple(float(v) for v in row.split(",")) for row in text.strip().split(";"))
+        if len(rows) == 3 and all(len(row) == 3 for row in rows):
+            return rows
+    except ValueError:
+        pass
+    return IDENTITY_MATRIX
+
+
+def apply_matrix(matrix, sample):
+    return tuple(sum(matrix[r][c] * sample[c] for c in range(3)) for r in range(3))
+
+
+def soft_deadzone(value, deadzone):
+    if abs(value) <= deadzone:
+        return 0.0
+    return math.copysign(abs(value) - deadzone, value)
+
+
+class MotionFilter:
+    """Extracts vehicle acceleration from raw accelerometer samples.
+
+    A slow low-pass filter tracks gravity (and therefore how the console is held);
+    subtracting it leaves the linear acceleration of the vehicle. Constant speed
+    produces no output, so the dots settle back to the center like Apple's cues.
+    """
+
+    GRAVITY_TAU = 2.5
+    SMOOTH_TAU = 0.12
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.gravity = None
+        self.smooth = None
+
+    def set_gravity(self, sample):
+        self.gravity = list(sample)
+        self.smooth = list(sample)
+
+    def update(self, sample, dt, auto_scale=False):
+        if self.gravity is None:
+            self.set_gravity(sample)
+        dt = max(dt, 1e-3)
+        a_gravity = 1.0 - math.exp(-dt / self.GRAVITY_TAU)
+        a_smooth = 1.0 - math.exp(-dt / self.SMOOTH_TAU)
+        for i in range(3):
+            self.gravity[i] += a_gravity * (sample[i] - self.gravity[i])
+            self.smooth[i] += a_smooth * (sample[i] - self.smooth[i])
+        linear = [self.smooth[i] - self.gravity[i] for i in range(3)]
+        if auto_scale:
+            norm = math.sqrt(sum(v * v for v in self.gravity))
+            if norm > 1e-6:
+                factor = UNITS_PER_G / norm
+                linear = [v * factor for v in linear]
+        return linear
+
 
 class Plugin:
     SETTINGS_RANGES = {
@@ -31,17 +99,20 @@ class Plugin:
         self.dot_color = "#ffffff"
         self.dot_opacity = 0.95
         
-        self.baseline_x = None
-        self.baseline_y = None
-        self.baseline_z = None
+        self.filter = MotionFilter()
         self.calibrating = False
         self.calibration_samples = []
-        
-        self.smooth_x = 0.0
-        self.smooth_y = 0.0
-        self.alpha = 0.16
         self.settings_path = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
-        self.sensor_status = {"status": "starting", "message": None, "sensor": None}
+        self.sensor_status = {"status": "starting", "message": None, "sensor": None, "code": None}
+
+    @staticmethod
+    def _read_float(path, default):
+        try:
+            with open(path, "r") as f:
+                value = float(f.read().strip())
+            return value if math.isfinite(value) and value > 0 else default
+        except (OSError, ValueError):
+            return default
 
     def find_sensor(self):
         for dev in sorted(glob.glob("/sys/bus/iio/devices/iio:device*")):
@@ -56,8 +127,14 @@ class Plugin:
                     if os.path.exists(name_file):
                         with open(name_file, "r") as f:
                             name = f.read().strip()
-                    decky.logger.info(f"[Deckamine] Sensor IIO detectado: {name} en {dev}")
-                    return {"type": "iio", "path": dev, "name": name}
+                    scale = self._read_float(os.path.join(dev, "in_accel_scale"), 1.0)
+                    matrix = IDENTITY_MATRIX
+                    matrix_file = os.path.join(dev, "in_accel_mount_matrix")
+                    if os.path.isfile(matrix_file):
+                        with open(matrix_file, "r") as f:
+                            matrix = parse_mount_matrix(f.read())
+                    decky.logger.info(f"[Deckamine] IIO sensor detected: {name} at {dev}")
+                    return {"type": "iio", "path": dev, "name": name, "scale": scale, "matrix": matrix}
             except Exception as e:
                 decky.logger.error(f"[Deckamine] Error explorando IIO {dev}: {e}")
 
@@ -69,12 +146,12 @@ class Plugin:
                         event_dir = os.path.basename(os.path.dirname(os.path.dirname(name_path)))
                         ev_path = f"/dev/input/{event_dir}"
                         if os.path.exists(ev_path):
-                            decky.logger.info(f"[Deckamine] Sensor Evdev detectado: {dname} en {ev_path}")
+                            decky.logger.info(f"[Deckamine] Evdev sensor detected: {dname} at {ev_path}")
                             return {"type": "evdev", "path": ev_path, "name": dname}
             except Exception as e:
-                decky.logger.error(f"[Deckamine] Error explorando evdev {name_path}: {e}")
+                decky.logger.error(f"[Deckamine] Error scanning evdev {name_path}: {e}")
 
-        decky.logger.error("[Deckamine] No se encontró un acelerómetro IIO o evdev compatible")
+        decky.logger.error("[Deckamine] No compatible IIO or evdev accelerometer found")
         return None
 
     async def _main(self):
@@ -82,16 +159,16 @@ class Plugin:
         self._load_settings()
         self.sensor_info = self.find_sensor()
         if self.sensor_info is None:
-            await self._set_sensor_status("unavailable", "No se detectó un acelerómetro compatible.")
+            await self._set_sensor_status("unavailable", "No compatible accelerometer detected.", "no_sensor")
             return
-        decky.logger.info(f"[Deckamine] Iniciando servicio ({self.sensor_info['type']}) en: {self.sensor_info['path']}")
-        await self._set_sensor_status("starting", "Esperando las primeras lecturas del acelerómetro.")
+        decky.logger.info(f"[Deckamine] Starting service ({self.sensor_info['type']}) at: {self.sensor_info['path']}")
+        await self._set_sensor_status("starting", "Waiting for the first accelerometer readings.", "waiting")
         self.running = True
         self.task = self.loop.create_task(self.motion_loop())
 
-    async def _set_sensor_status(self, status, message=None):
+    async def _set_sensor_status(self, status, message=None, code=None):
         sensor = self.sensor_info["name"] if self.sensor_info else None
-        new_status = {"status": status, "message": message, "sensor": sensor}
+        new_status = {"status": status, "message": message, "sensor": sensor, "code": code}
         if new_status == self.sensor_status:
             return
         self.sensor_status = new_status
@@ -105,13 +182,13 @@ class Plugin:
             with open(self.settings_path, "r") as settings_file:
                 settings = json.load(settings_file)
             if not isinstance(settings, dict):
-                raise ValueError("El archivo de ajustes debe contener un objeto JSON")
+                raise ValueError("The settings file must contain a JSON object")
             self._apply_settings(settings)
-            decky.logger.info("[Deckamine] Ajustes persistentes cargados")
+            decky.logger.info("[Deckamine] Persistent settings loaded")
         except FileNotFoundError:
-            decky.logger.info("[Deckamine] No hay ajustes guardados; se usarán los valores predeterminados")
+            decky.logger.info("[Deckamine] No saved settings; using defaults")
         except (OSError, ValueError, TypeError, KeyError) as e:
-            decky.logger.error(f"[Deckamine] No se pudieron cargar los ajustes: {e}")
+            decky.logger.error(f"[Deckamine] Could not load settings: {e}")
 
     def _apply_settings(self, settings):
         updated = self._validate_settings(settings)
@@ -119,37 +196,37 @@ class Plugin:
 
     def _validate_settings(self, settings):
         if not isinstance(settings, dict):
-            raise ValueError("Los ajustes deben enviarse como un objeto")
+            raise ValueError("Settings must be sent as an object")
 
         updated = self.get_settings_sync()
         for key in ("enabled", "invert_x", "invert_y"):
             if key in settings:
                 if type(settings[key]) is not bool:
-                    raise ValueError(f"{key} debe ser verdadero o falso")
+                    raise ValueError(f"{key} must be true or false")
                 updated[key] = settings[key]
 
         for key in ("sensitivity", "deadzone", "dot_opacity"):
             if key in settings:
                 value = settings[key]
                 if isinstance(value, bool) or not isinstance(value, (int, float)):
-                    raise ValueError(f"{key} debe ser un número")
+                    raise ValueError(f"{key} must be a number")
                 value = float(value)
                 minimum, maximum = self.SETTINGS_RANGES[key]
                 if not math.isfinite(value) or not minimum <= value <= maximum:
-                    raise ValueError(f"{key} debe estar entre {minimum} y {maximum}")
+                    raise ValueError(f"{key} must be between {minimum} and {maximum}")
                 updated[key] = value
 
         if "dot_size" in settings:
             value = settings["dot_size"]
             minimum, maximum = self.SETTINGS_RANGES["dot_size"]
             if type(value) is not int or not minimum <= value <= maximum:
-                raise ValueError(f"dot_size debe ser un entero entre {minimum} y {maximum}")
+                raise ValueError(f"dot_size must be an integer between {minimum} and {maximum}")
             updated["dot_size"] = value
 
         if "dot_color" in settings:
             value = settings["dot_color"]
             if not isinstance(value, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
-                raise ValueError("dot_color debe ser un color hexadecimal de seis dígitos")
+                raise ValueError("dot_color must be a six-digit hex color")
             updated["dot_color"] = value.lower()
 
         return updated
@@ -200,15 +277,19 @@ class Plugin:
             except Exception:
                 pass
             self.evdev_fd = -1
-        decky.logger.info("[Deckamine] Servicio detenido exitosamente")
+        decky.logger.info("[Deckamine] Service stopped")
 
     async def motion_loop(self):
         if self.sensor_info is None:
-            await self._set_sensor_status("unavailable", "No se detectó un acelerómetro compatible.")
+            await self._set_sensor_status("unavailable", "No compatible accelerometer detected.", "no_sensor")
             return
 
         is_iio = self.sensor_info["type"] == "iio"
         rx, ry, rz = 0.0, 0.0, 0.0
+        matrix = self.sensor_info.get("matrix", IDENTITY_MATRIX)
+        to_units = self.sensor_info.get("scale", 1.0) / GRAVITY_MS2 * UNITS_PER_G
+        last_time = time.monotonic()
+        self.filter.reset()
 
         raw_x_file = ""
         raw_y_file = ""
@@ -226,7 +307,7 @@ class Plugin:
             try:
                 self.evdev_fd = os.open(self.sensor_info["path"], os.O_RDONLY | os.O_NONBLOCK)
             except Exception as e:
-                decky.logger.error(f"[Deckamine] Error abriendo evdev {self.sensor_info['path']}: {e}")
+                decky.logger.error(f"[Deckamine] Error opening evdev {self.sensor_info['path']}: {e}")
 
         while self.running:
             try:
@@ -234,7 +315,7 @@ class Plugin:
                     channels = (raw_x_file, raw_y_file, raw_z_file)
                     missing = [path for path in channels if not os.path.isfile(path)]
                     if missing:
-                        raise OSError(f"Falta un canal del acelerómetro: {missing[0]}")
+                        raise OSError(f"Missing accelerometer channel: {missing[0]}")
                     with open(raw_x_file, "r") as fx, open(raw_y_file, "r") as fy, open(raw_z_file, "r") as fz:
                         rx = float(fx.read().strip())
                         ry = float(fy.read().strip())
@@ -245,7 +326,7 @@ class Plugin:
                             self.evdev_fd = os.open(self.sensor_info["path"], os.O_RDONLY | os.O_NONBLOCK)
                             seen_axes.clear()
                         except OSError as e:
-                            await self._set_sensor_status("error", f"No se pudo abrir el sensor: {e}")
+                            await self._set_sensor_status("error", f"Could not open the sensor: {e}", "open_failed")
                             await asyncio.sleep(1.0)
                             continue
 
@@ -255,7 +336,7 @@ class Plugin:
                             os.close(self.evdev_fd)
                             self.evdev_fd = -1
                             seen_axes.clear()
-                            raise OSError("El dispositivo del sensor se desconectó")
+                            raise OSError("The sensor device was disconnected")
                         for offset in range(0, len(data) - event_sz + 1, event_sz):
                             _, _, ev_type, ev_code, ev_val = struct.unpack_from(event_fmt, data, offset)
                             if ev_type == 3:
@@ -277,60 +358,37 @@ class Plugin:
 
                 await self._set_sensor_status("ready")
 
-                if self.baseline_x is None:
-                    self.baseline_x = rx
-                    self.baseline_y = ry
-                    self.baseline_z = rz
-                    decky.logger.info(f"[Deckamine] Postura inicial registrada: X={rx}, Y={ry}, Z={rz}")
+                now = time.monotonic()
+                dt = now - last_time
+                last_time = now
+                sample = apply_matrix(matrix, (rx * to_units, ry * to_units, rz * to_units))
 
                 if self.calibrating:
-                    self.calibration_samples.append((rx, ry, rz))
+                    self.calibration_samples.append(sample)
                     if len(self.calibration_samples) >= 15:
-                        avg_x = sum(s[0] for s in self.calibration_samples) / len(self.calibration_samples)
-                        avg_y = sum(s[1] for s in self.calibration_samples) / len(self.calibration_samples)
-                        avg_z = sum(s[2] for s in self.calibration_samples) / len(self.calibration_samples)
-                        self.baseline_x = avg_x
-                        self.baseline_y = avg_y
-                        self.baseline_z = avg_z
-                        self.smooth_x = 0.0
-                        self.smooth_y = 0.0
+                        count = len(self.calibration_samples)
+                        avg = [sum(s[i] for s in self.calibration_samples) / count for i in range(3)]
+                        self.filter.set_gravity(avg)
                         self.calibrating = False
                         self.calibration_samples = []
-                        decky.logger.info(f"[Deckamine] Calibrado completado: X={avg_x}, Y={avg_y}, Z={avg_z}")
-                        await decky.emit("deckamine_calibrated", {"status": "ok", "x": avg_x, "y": avg_y})
+                        decky.logger.info(f"[Deckamine] Calibration complete: X={avg[0]:.0f}, Y={avg[1]:.0f}, Z={avg[2]:.0f}")
+                        await decky.emit("deckamine_calibrated", {"status": "ok", "x": avg[0], "y": avg[1]})
 
+                offset_x, offset_y = self._compute_offsets(sample, dt, auto_scale=not is_iio)
                 if self.enabled:
-                    dx = rx - self.baseline_x
-                    dy = ry - self.baseline_y
-
-                    self.smooth_x = (self.smooth_x * (1.0 - self.alpha)) + (dx * self.alpha)
-                    self.smooth_y = (self.smooth_y * (1.0 - self.alpha)) + (dy * self.alpha)
-
-                    val_x = self.smooth_x if abs(self.smooth_x) > self.deadzone else 0.0
-                    val_y = self.smooth_y if abs(self.smooth_y) > self.deadzone else 0.0
-
-                    if self.invert_x:
-                        val_x = -val_x
-                    if self.invert_y:
-                        val_y = -val_y
-
-                    scale = (self.sensitivity / 5.0) * (38.0 / 2200.0)
-                    offset_x = max(-42.0, min(42.0, val_x * scale))
-                    offset_y = max(-42.0, min(42.0, val_y * scale))
-
                     await decky.emit("deckamine_motion", {
                         "x": round(offset_x, 2),
                         "y": round(offset_y, 2),
-                        "raw_x": round(rx, 1),
-                        "raw_y": round(ry, 1),
+                        "raw_x": round(sample[0], 1),
+                        "raw_y": round(sample[1], 1),
                         "active": True
                     })
                 else:
                     await decky.emit("deckamine_motion", {
                         "x": 0.0,
                         "y": 0.0,
-                        "raw_x": round(rx, 1),
-                        "raw_y": round(ry, 1),
+                        "raw_x": round(sample[0], 1),
+                        "raw_y": round(sample[1], 1),
                         "active": False
                     })
 
@@ -339,9 +397,9 @@ class Plugin:
             except Exception as e:
                 error = str(e)
                 if error != last_sensor_error:
-                    decky.logger.error(f"[Deckamine] Error leyendo el sensor: {error}")
+                    decky.logger.error(f"[Deckamine] Error reading the sensor: {error}")
                     last_sensor_error = error
-                await self._set_sensor_status("error", f"No se pudo leer el sensor: {error}")
+                await self._set_sensor_status("error", f"Could not read the sensor: {error}", "read_failed")
                 await decky.emit("deckamine_motion", {
                     "x": 0.0,
                     "y": 0.0,
@@ -361,10 +419,27 @@ class Plugin:
 
             await asyncio.sleep(0.033)
 
+    def _compute_offsets(self, sample, dt, auto_scale=False):
+        linear = self.filter.update(sample, dt, auto_scale)
+        # Screen Y points down while the sensor frame's Y points up.
+        ax, ay = linear[0], -linear[1]
+        val_x = soft_deadzone(ax, self.deadzone)
+        val_y = soft_deadzone(ay, self.deadzone)
+        if self.invert_x:
+            val_x = -val_x
+        if self.invert_y:
+            val_y = -val_y
+        # Dots drift against the acceleration, like unrestrained objects in the cabin.
+        gain = (self.sensitivity / 5.0) * (38.0 / 1000.0)
+        return (
+            MAX_OFFSET * math.tanh(-val_x * gain / MAX_OFFSET),
+            MAX_OFFSET * math.tanh(-val_y * gain / MAX_OFFSET),
+        )
+
     async def calibrate(self) -> bool:
         if not self.running or self.sensor_info is None:
             return False
-        decky.logger.info("[Deckamine] Iniciando calibracion...")
+        decky.logger.info("[Deckamine] Starting calibration...")
         self.calibration_samples = []
         self.calibrating = True
         return True
@@ -377,7 +452,7 @@ class Plugin:
         try:
             self._save_settings(updated)
         except OSError as e:
-            decky.logger.error(f"[Deckamine] No se pudieron guardar los ajustes: {e}")
+            decky.logger.error(f"[Deckamine] Could not save settings: {e}")
             raise
         self._assign_settings(updated)
         return True

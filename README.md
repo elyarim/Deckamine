@@ -20,7 +20,9 @@ By displaying subtle, animated dots along the screen edges that respond to devic
 ## ✨ Features
 
 - **In-Game Overlay Persistence:** Leverages GameScope's composition state pipeline to remain pinned and visible while playing any game, without disappearing when closing the Decky menu.
-- **Hardware IMU Integration:** Reads directly from the onboard Linux Industrial I/O (`/sys/bus/iio/devices/`) sensors (such as Bosch BMI323) with a continuous exponential moving average (EMA) filter.
+- **Vehicle Acceleration Tracking (like Apple's Vehicle Motion Cues):** A slow gravity filter separates the console's tilt from the vehicle's linear acceleration. Dots drift against acceleration, braking and turns, and settle back to center at constant speed. Holding or tilting the console does not move them.
+- **Hardware IMU Integration:** Reads the onboard Linux Industrial I/O (`/sys/bus/iio/devices/`) sensors (such as Bosch BMI323 on the ROG Ally), applying the sensor's scale and mount matrix. Steam Deck's evdev motion sensor (`Steam Deck Motion Sensors`) is also supported on a best-effort basis; it has not been verified on real Steam Deck hardware yet, so testers are welcome (use Invert X/Y if the direction is flipped).
+- **English / Spanish UI:** Follows the Steam language automatically.
 - **Spring-Damper Physics Engine:** Simulates realistic physical inertia at native display refresh rates (60 Hz / 120 Hz) using `requestAnimationFrame`.
 - **Zero Impact on Gaming Performance:**
   - Direct imperative DOM transforms.
