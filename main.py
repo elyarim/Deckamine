@@ -470,7 +470,6 @@ class Plugin:
                             continue
 
                     try:
-                        # Drain the queue: the sensor emits more events per second than one read per tick.
                         for _ in range(32):
                             data = os.read(self.evdev_fd, event_sz * 64)
                             if not data:
@@ -566,7 +565,6 @@ class Plugin:
 
     def _compute_offsets(self, sample, dt, auto_scale=False, gyro=None):
         linear = self.filter.update(sample, dt, auto_scale)
-        # Screen Y points down while the sensor frame's Y points up.
         ax, ay = linear[0], -linear[1]
         if gyro is not None:
             norm = math.sqrt(sum(v * v for v in self.filter.gravity))
@@ -580,7 +578,6 @@ class Plugin:
             val_x = -val_x
         if self.invert_y:
             val_y = -val_y
-        # Dots drift against the acceleration, like unrestrained objects in the cabin.
         gain = (self.sensitivity / 5.0) * (38.0 / 1000.0)
         return (self._shape(-val_x * gain), self._shape(-val_y * gain))
 
