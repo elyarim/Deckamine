@@ -378,6 +378,15 @@ class Plugin:
             **{key: getattr(self, key) for key in ("side_width", "band_height", *self.INT_SETTINGS, *self.BOOL_SETTINGS[3:], *self.ENUM_SETTINGS)},
         }
 
+    async def _uninstall(self):
+        for path in (self.settings_path, self.settings_path + ".tmp"):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                decky.logger.error(f"[Deckamine] Could not remove {path}: {e}")
+
     async def _unload(self):
         self.running = False
         if self.task and not self.task.done():
