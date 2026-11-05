@@ -8,6 +8,12 @@ import time
 import asyncio
 import decky
 
+STEAM_DECK_HID_ID = "0003:000028DE:00001205"
+DECK_REPORT_SIZE = 64
+DECK_STATE_REPORT_TYPE = 0x09
+# Accelerometer offset in the Deck state report (same layout as the kernel hid-steam driver).
+DECK_ACCEL_OFFSET = 24
+
 GRAVITY_MS2 = 9.80665
 # Internal acceleration unit: 1/4096 g, so the slider ranges are device independent.
 UNITS_PER_G = 4096.0
@@ -106,6 +112,7 @@ class Plugin:
         self.loop = None
         self.task = None
         self.evdev_fd = -1
+        self.hidraw_fds = []
         
         self.enabled = False
         self.sensitivity = 5.0
@@ -185,8 +192,70 @@ class Plugin:
             except Exception as e:
                 decky.logger.error(f"[Deckamine] Error scanning evdev {name_path}: {e}")
 
-        decky.logger.error("[Deckamine] No compatible IIO or evdev accelerometer found")
+        # The Steam Deck IMU lives in the controller and is only reachable through hidraw.
+        deck_paths = self.find_deck_hidraw()
+        if deck_paths:
+            decky.logger.info(f"[Deckamine] Steam Deck IMU (hidraw) candidates: {deck_paths}")
+            return {"type": "hidraw", "path": deck_paths[0], "paths": deck_paths, "name": "Steam Deck IMU"}
+
+        decky.logger.error("[Deckamine] No compatible IIO, evdev or hidraw accelerometer found")
         return None
+
+    def find_deck_hidraw(self):
+        paths = []
+        for uevent in sorted(glob.glob("/sys/class/hidraw/hidraw*/device/uevent")):
+            try:
+                with open(uevent, "r") as f:
+                    content = f.read().upper()
+                if f"HID_ID={STEAM_DECK_HID_ID}" in content:
+                    node = os.path.basename(os.path.dirname(os.path.dirname(uevent)))
+                    paths.append(f"/dev/{node}")
+            except Exception as e:
+                decky.logger.error(f"[Deckamine] Error scanning hidraw {uevent}: {e}")
+        return paths
+
+    @staticmethod
+    def parse_deck_imu_report(data):
+        if (
+            len(data) != DECK_REPORT_SIZE
+            or data[0] != 1
+            or data[1] != 0
+            or data[2] != DECK_STATE_REPORT_TYPE
+        ):
+            return None
+        ax, az, ay = struct.unpack_from("<hhh", data, DECK_ACCEL_OFFSET)
+        return float(ax), float(ay), float(-az)
+
+    def _open_hidraw(self):
+        for path in self.sensor_info["paths"]:
+            try:
+                self.hidraw_fds.append(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+            except OSError as e:
+                decky.logger.error(f"[Deckamine] Error opening hidraw {path}: {e}")
+        if not self.hidraw_fds:
+            raise OSError("Could not open the Steam Deck controller device (permission denied?)")
+
+    def _close_hidraw(self):
+        for fd in self.hidraw_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.hidraw_fds = []
+
+    def _read_deck_imu(self):
+        # Several hidraw nodes share the Deck's ID; only the controller one emits state reports.
+        latest = None
+        for fd in self.hidraw_fds:
+            for _ in range(64):
+                try:
+                    data = os.read(fd, DECK_REPORT_SIZE)
+                except BlockingIOError:
+                    break
+                frame = self.parse_deck_imu_report(data)
+                if frame is not None:
+                    latest = frame
+        return latest
 
     async def _main(self):
         self.loop = asyncio.get_event_loop()
@@ -323,6 +392,7 @@ class Plugin:
             except Exception:
                 pass
             self.evdev_fd = -1
+        self._close_hidraw()
         decky.logger.info("[Deckamine] Service stopped")
 
     async def motion_loop(self):
@@ -331,6 +401,7 @@ class Plugin:
             return
 
         is_iio = self.sensor_info["type"] == "iio"
+        is_hidraw = self.sensor_info["type"] == "hidraw"
         rx, ry, rz = 0.0, 0.0, 0.0
         matrix = self.sensor_info.get("matrix", IDENTITY_MATRIX)
         to_units = self.sensor_info.get("scale", 1.0) / GRAVITY_MS2 * UNITS_PER_G
@@ -354,7 +425,7 @@ class Plugin:
             raw_x_file = os.path.join(self.sensor_info["path"], "in_accel_x_raw")
             raw_y_file = os.path.join(self.sensor_info["path"], "in_accel_y_raw")
             raw_z_file = os.path.join(self.sensor_info["path"], "in_accel_z_raw")
-        else:
+        elif not is_hidraw:
             try:
                 self.evdev_fd = os.open(self.sensor_info["path"], os.O_RDONLY | os.O_NONBLOCK)
             except Exception as e:
@@ -362,7 +433,15 @@ class Plugin:
 
         while self.running:
             try:
-                if is_iio:
+                if is_hidraw:
+                    if not self.hidraw_fds:
+                        self._open_hidraw()
+                    frame = self._read_deck_imu()
+                    if frame is None:
+                        await asyncio.sleep(0.033)
+                        continue
+                    rx, ry, rz = frame
+                elif is_iio:
                     channels = (raw_x_file, raw_y_file, raw_z_file)
                     missing = [path for path in channels if not os.path.isfile(path)]
                     if missing:
@@ -454,6 +533,7 @@ class Plugin:
                 if error != last_sensor_error:
                     decky.logger.error(f"[Deckamine] Error reading the sensor: {error}")
                     last_sensor_error = error
+                self._close_hidraw()
                 await self._set_sensor_status("error", f"Could not read the sensor: {error}", "read_failed")
                 await decky.emit("deckamine_motion", {
                     "x": 0.0,

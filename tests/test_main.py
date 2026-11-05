@@ -90,6 +90,7 @@ class PluginSettingsTests(unittest.TestCase):
         with mock.patch("main.glob.glob", side_effect=[
             ["/sys/bus/iio/devices/iio:device4"],
             [],
+            [],
         ]), mock.patch("main.os.path.isfile", side_effect=lambda path: not path.endswith("_z_raw")):
             self.assertIsNone(self.plugin.find_sensor())
 
@@ -129,6 +130,14 @@ class MotionPhysicsTests(unittest.TestCase):
         for bad in ({"profile": "boat"}, {"side_width": 99}, {"idle_fade": "yes"}):
             with self.assertRaises(ValueError):
                 self.plugin._validate_settings(bad)
+    def test_deck_hidraw_report_parsing(self):
+        import struct
+        report = bytearray(64)
+        report[0], report[1], report[2] = 1, 0, 9
+        struct.pack_into("<hhh", report, 24, 100, 200, 300)
+        self.assertEqual(Plugin.parse_deck_imu_report(bytes(report)), (100.0, 300.0, -200.0))
+        self.assertIsNone(Plugin.parse_deck_imu_report(b"\x00" * 64))
+        self.assertIsNone(Plugin.parse_deck_imu_report(b"\x01"))
     def test_resting_and_tilting_slowly_do_not_move_dots(self):
         self.assertEqual(self.run_samples(self.GRAVITY, 2), (0.0, 0.0))
         for step in range(60):
