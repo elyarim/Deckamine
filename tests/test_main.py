@@ -113,6 +113,22 @@ class MotionPhysicsTests(unittest.TestCase):
             offsets = self.plugin._compute_offsets(sample, dt)
         return offsets
 
+    def test_nonlinear_curve_suppresses_small_forces(self):
+        self.plugin.nonlinear = False
+        self.plugin.filter.set_gravity(self.GRAVITY)
+        linear = self.run_samples((600.0, 0.0, 4096.0), 0.3)
+        self.plugin.filter.set_gravity(self.GRAVITY)
+        self.plugin.nonlinear = True
+        curved = self.run_samples((600.0, 0.0, 4096.0), 0.3)
+        self.assertLess(abs(curved[0]), abs(linear[0]))
+
+    def test_new_settings_are_validated(self):
+        updated = self.plugin._validate_settings({"profile": "car", "dot_style": "ring", "side_width": 10, "use_gyro": True})
+        self.assertEqual(updated["profile"], "car")
+        self.assertTrue(updated["use_gyro"])
+        for bad in ({"profile": "boat"}, {"side_width": 99}, {"idle_fade": "yes"}):
+            with self.assertRaises(ValueError):
+                self.plugin._validate_settings(bad)
     def test_resting_and_tilting_slowly_do_not_move_dots(self):
         self.assertEqual(self.run_samples(self.GRAVITY, 2), (0.0, 0.0))
         for step in range(60):

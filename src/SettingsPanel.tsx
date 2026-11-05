@@ -13,13 +13,15 @@ import { rpcCalibrate, rpcGetSettings, rpcSetSettings, rpcGetSensorStatus } from
 import { t } from "./i18n";
 import type { DeckamineSettings, SensorStatus } from "./types";
 
-const COLOR_PRESETS = [
-  { label: () => t("colorBicolor"),   value: "#ffffff" },
-  { label: () => t("colorSoftWhite"), value: "#e0e0e0" },
-  { label: () => t("colorCyan"),      value: "#00e5ff" },
-  { label: () => t("colorAmber"),     value: "#ffb300" },
-  { label: () => t("colorGreen"),     value: "#00e676" },
-];
+const PROFILES = [
+  { id: "custom", label: "profileCustom", preset: null },
+  { id: "car", label: "profileCar", preset: { sensitivity: 5, deadzone: 200, dot_density: 0.8 } },
+  { id: "train", label: "profileTrain", preset: { sensitivity: 7, deadzone: 100, dot_density: 0.6 } },
+  { id: "plane", label: "profilePlane", preset: { sensitivity: 4, deadzone: 300, dot_density: 0.5 } },
+] as const;
+const SHAPE_IDS = ['solid', 'ring', 'soft', 'star', 'moon', 'heart', 'coin', 'diamond', 'dpad', 'triangle', 'square', 'bolt', 'ghost'];
+const SHAPE_LABELS: Record<string, string> = { solid: "styleSolid", ring: "styleRing", soft: "styleSoft" };
+const SHAPE_OPTIONS = () => SHAPE_IDS.map((id) => ({ label: t((SHAPE_LABELS[id] ?? "shape_" + id) as any), data: id }));
 const STATUS_KEYS = {
   starting: "statusStarting",
   ready: "statusReady",
@@ -125,10 +127,17 @@ export function SettingsPanel() {
     }
   };
 
+  const applyProfile = (id: string) => {
+    const profile = PROFILES.find((p) => p.id === id);
+    if (profile) save({ ...(profile.preset ?? {}), profile: profile.id });
+  };
+
   const handleTest = () => {
-    store.setMotionDirect(38, 0);
-    setTimeout(() => store.setMotionDirect(-38, 0), 350);
-    setTimeout(() => store.setMotionDirect(0, 0),   700);
+    store.test_until = performance.now() + 4000;
+    for (let i = 0; i < 6; i++) {
+      setTimeout(() => store.setMotionDirect(i % 2 ? -38 : 38, 0), i * 650);
+    }
+    setTimeout(() => store.setMotionDirect(0, 0), 6 * 650);
   };
 
   return (
@@ -173,15 +182,59 @@ export function SettingsPanel() {
           <ToggleField label={t("invertY")} checked={store.invert_y} onChange={(v) => save({ invert_y: v })} />
         </PanelSectionRow>
       </PanelSection>
+      <PanelSection title={t("sectionFeatures")}>
+        <PanelSectionRow>
+          <DropdownItem label={t("language")} rgOptions={[{ label: t("langAuto"), data: "auto" }, { label: "English", data: "en" }, { label: "Español", data: "es" }]} selectedOption={store.language} onChange={(o) => save({ language: o.data })} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <DropdownItem label={t("profile")} rgOptions={PROFILES.map((p) => ({ label: t(p.label), data: p.id }))} selectedOption={store.profile} onChange={(o) => applyProfile(o.data)} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField label={t("gyro")} description={t("gyroDesc")} checked={store.use_gyro} onChange={(v) => save({ use_gyro: v })} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField label={t("nonlinear")} description={t("nonlinearDesc")} checked={store.nonlinear} onChange={(v) => save({ nonlinear: v })} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField label={t("idleFade")} description={t("idleFadeDesc")} checked={store.idle_fade} onChange={(v) => save({ idle_fade: v })} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField label={t("autoActivate")} description={t("autoActivateDesc")} checked={store.auto_activate} onChange={(v) => save({ auto_activate: v })} />
+        </PanelSectionRow>
+      </PanelSection>
       <PanelSection title={t("sectionVisual")}>
         <PanelSectionRow>
           <SliderField label={t("size")} value={store.dot_size} min={8} max={22} step={1} showValue onChange={(v) => save({ dot_size: v })} />
         </PanelSectionRow>
         <PanelSectionRow>
+          <SliderField label={t("sideWidth")} value={store.side_width} min={4} max={16} step={1} showValue onChange={(v) => save({ side_width: v })} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <SliderField label={t("bandHeight")} value={store.band_height} min={6} max={20} step={1} showValue onChange={(v) => save({ band_height: v })} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <DropdownItem label={t("style")} rgOptions={SHAPE_OPTIONS()} selectedOption={store.dot_style} onChange={(o) => save({ dot_style: o.data })} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <SliderField label={t("density")} value={Math.round(store.dot_density * 100)} min={20} max={100} step={5} showValue onChange={(v) => save({ dot_density: v / 100 })} />
           <SliderField label={t("opacity")} value={Math.round(store.dot_opacity * 100)} min={30} max={100} step={5} showValue onChange={(v) => save({ dot_opacity: v / 100 })} />
         </PanelSectionRow>
         <PanelSectionRow>
-          <DropdownItem label={t("color")} rgOptions={COLOR_PRESETS.map((p) => ({ label: p.label(), data: p.value }))} selectedOption={store.dot_color} onChange={(o) => save({ dot_color: o.data })} />
+          <DropdownItem label={t("colorMode")} rgOptions={[{ label: t("modeSingle"), data: "single" }, { label: t("modeBicolor"), data: "bicolor" }, { label: t("modeContrast"), data: "contrast" }]} selectedOption={store.color_mode} onChange={(o) => save({ color_mode: o.data })} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <SliderField label={t("hue")} value={store.hue} min={0} max={360} step={5} showValue onChange={(v) => save({ hue: v })} />
+        </PanelSectionRow>
+        {store.color_mode === "bicolor" && (
+          <PanelSectionRow>
+            <SliderField label={t("hue2")} value={store.hue2} min={0} max={360} step={5} showValue onChange={(v) => save({ hue2: v })} />
+          </PanelSectionRow>
+        )}
+        <PanelSectionRow>
+          <SliderField label={t("saturation")} value={store.saturation} min={0} max={100} step={5} showValue onChange={(v) => save({ saturation: v })} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <SliderField label={t("brightness")} value={store.brightness} min={30} max={100} step={5} showValue onChange={(v) => save({ brightness: v })} />
         </PanelSectionRow>
       </PanelSection>
     </div>

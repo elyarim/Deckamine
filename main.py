@@ -13,6 +13,7 @@ GRAVITY_MS2 = 9.80665
 UNITS_PER_G = 4096.0
 IDENTITY_MATRIX = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
 MAX_OFFSET = 42.0
+GYRO_ASSUMED_SPEED = 15.0
 
 
 def parse_mount_matrix(text):
@@ -81,6 +82,22 @@ class Plugin:
         "deadzone": (50.0, 600.0),
         "dot_size": (8, 22),
         "dot_opacity": (0.3, 1.0),
+        "dot_density": (0.2, 1.0),
+        "side_width": (4, 16),
+        "band_height": (6, 20),
+        "hue": (0, 360),
+        "hue2": (0, 360),
+        "saturation": (0, 100),
+        "brightness": (30, 100),
+    }
+
+    BOOL_SETTINGS = ("enabled", "invert_x", "invert_y", "use_gyro", "nonlinear", "idle_fade", "auto_activate")
+    INT_SETTINGS = ("hue", "hue2", "saturation", "brightness")
+    ENUM_SETTINGS = {
+        "profile": ("custom", "car", "train", "plane"),
+        "color_mode": ("single", "bicolor", "contrast"),
+        "language": ("auto", "en", "es"),
+        "dot_style": ('solid', 'ring', 'soft', 'star', 'moon', 'heart', 'coin', 'diamond', 'dpad', 'triangle', 'square', 'bolt', 'ghost'),
     }
 
     def __init__(self):
@@ -98,6 +115,21 @@ class Plugin:
         self.dot_size = 14
         self.dot_color = "#ffffff"
         self.dot_opacity = 0.95
+        self.dot_density = 1.0
+        self.side_width = 8
+        self.band_height = 12
+        self.use_gyro = False
+        self.nonlinear = True
+        self.idle_fade = True
+        self.auto_activate = False
+        self.color_mode = "contrast"
+        self.hue = 0
+        self.hue2 = 200
+        self.language = "auto"
+        self.saturation = 0
+        self.brightness = 100
+        self.profile = "custom"
+        self.dot_style = "solid"
         
         self.filter = MotionFilter()
         self.calibrating = False
@@ -133,8 +165,10 @@ class Plugin:
                     if os.path.isfile(matrix_file):
                         with open(matrix_file, "r") as f:
                             matrix = parse_mount_matrix(f.read())
-                    decky.logger.info(f"[Deckamine] IIO sensor detected: {name} at {dev}")
-                    return {"type": "iio", "path": dev, "name": name, "scale": scale, "matrix": matrix}
+                    has_gyro = all(os.path.isfile(os.path.join(dev, f"in_anglvel_{axis}_raw")) for axis in ("x", "y", "z"))
+                    gyro_scale = self._read_float(os.path.join(dev, "in_anglvel_scale"), 0.0) if has_gyro else 0.0
+                    decky.logger.info(f"[Deckamine] IIO sensor detected: {name} at {dev} (gyro: {gyro_scale > 0})")
+                    return {"type": "iio", "path": dev, "name": name, "scale": scale, "matrix": matrix, "gyro_scale": gyro_scale}
             except Exception as e:
                 decky.logger.error(f"[Deckamine] Error explorando IIO {dev}: {e}")
 
@@ -199,13 +233,13 @@ class Plugin:
             raise ValueError("Settings must be sent as an object")
 
         updated = self.get_settings_sync()
-        for key in ("enabled", "invert_x", "invert_y"):
+        for key in self.BOOL_SETTINGS:
             if key in settings:
                 if type(settings[key]) is not bool:
                     raise ValueError(f"{key} must be true or false")
                 updated[key] = settings[key]
 
-        for key in ("sensitivity", "deadzone", "dot_opacity"):
+        for key in ("sensitivity", "deadzone", "dot_opacity", "dot_density"):
             if key in settings:
                 value = settings[key]
                 if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -216,12 +250,19 @@ class Plugin:
                     raise ValueError(f"{key} must be between {minimum} and {maximum}")
                 updated[key] = value
 
-        if "dot_size" in settings:
-            value = settings["dot_size"]
-            minimum, maximum = self.SETTINGS_RANGES["dot_size"]
-            if type(value) is not int or not minimum <= value <= maximum:
-                raise ValueError(f"dot_size must be an integer between {minimum} and {maximum}")
-            updated["dot_size"] = value
+        for key in ("dot_size", "side_width", "band_height", *self.INT_SETTINGS):
+            if key in settings:
+                value = settings[key]
+                minimum, maximum = self.SETTINGS_RANGES[key]
+                if type(value) is not int or not minimum <= value <= maximum:
+                    raise ValueError(f"{key} must be an integer between {minimum} and {maximum}")
+                updated[key] = value
+
+        for key, options in self.ENUM_SETTINGS.items():
+            if key in settings:
+                if settings[key] not in options:
+                    raise ValueError(f"{key} must be one of {options}")
+                updated[key] = settings[key]
 
         if "dot_color" in settings:
             value = settings["dot_color"]
@@ -240,6 +281,9 @@ class Plugin:
         self.dot_size = updated["dot_size"]
         self.dot_color = updated["dot_color"]
         self.dot_opacity = updated["dot_opacity"]
+        self.dot_density = updated["dot_density"]
+        for key in ("side_width", "band_height", *self.INT_SETTINGS, *self.BOOL_SETTINGS[3:], *self.ENUM_SETTINGS):
+            setattr(self, key, updated[key])
 
     def _save_settings(self, settings):
         settings_dir = os.path.dirname(self.settings_path)
@@ -261,6 +305,8 @@ class Plugin:
             "dot_size": self.dot_size,
             "dot_color": self.dot_color,
             "dot_opacity": self.dot_opacity,
+            "dot_density": self.dot_density,
+            **{key: getattr(self, key) for key in ("side_width", "band_height", *self.INT_SETTINGS, *self.BOOL_SETTINGS[3:], *self.ENUM_SETTINGS)},
         }
 
     async def _unload(self):
@@ -298,6 +344,11 @@ class Plugin:
         event_sz = struct.calcsize(event_fmt)
         last_sensor_error = None
         seen_axes = set()
+        values = [0.0, 0.0, 0.0]
+        last_payload = None
+        idle_delay = 0.033
+        gyro_scale = self.sensor_info.get("gyro_scale", 0.0) if is_iio else 0.0
+        gyro_files = [os.path.join(self.sensor_info["path"], f"in_anglvel_{a}_raw") for a in ("x", "y", "z")] if gyro_scale > 0 else []
 
         if is_iio:
             raw_x_file = os.path.join(self.sensor_info["path"], "in_accel_x_raw")
@@ -331,32 +382,44 @@ class Plugin:
                             continue
 
                     try:
-                        data = os.read(self.evdev_fd, event_sz * 32)
-                        if not data:
-                            os.close(self.evdev_fd)
-                            self.evdev_fd = -1
-                            seen_axes.clear()
-                            raise OSError("The sensor device was disconnected")
-                        for offset in range(0, len(data) - event_sz + 1, event_sz):
-                            _, _, ev_type, ev_code, ev_val = struct.unpack_from(event_fmt, data, offset)
-                            if ev_type == 3:
-                                if ev_code == 0:
-                                    rx = float(ev_val)
-                                    seen_axes.add(0)
-                                elif ev_code == 1:
-                                    ry = float(ev_val)
-                                    seen_axes.add(1)
-                                elif ev_code == 2:
-                                    rz = float(ev_val)
-                                    seen_axes.add(2)
+                        # Drain the queue: the sensor emits more events per second than one read per tick.
+                        for _ in range(32):
+                            data = os.read(self.evdev_fd, event_sz * 64)
+                            if not data:
+                                raise OSError("The sensor device was disconnected")
+                            for offset in range(0, len(data) - event_sz + 1, event_sz):
+                                _, _, ev_type, ev_code, ev_val = struct.unpack_from(event_fmt, data, offset)
+                                if ev_type == 3 and ev_code in (0, 1, 2):
+                                    values[ev_code] = float(ev_val)
+                                    seen_axes.add(ev_code)
                     except BlockingIOError:
                         pass
+                    except OSError:
+                        try:
+                            os.close(self.evdev_fd)
+                        except OSError:
+                            pass
+                        self.evdev_fd = -1
+                        seen_axes.clear()
+                        raise
+                    rx, ry, rz = values
 
                     if not {0, 1, 2}.issubset(seen_axes):
                         await asyncio.sleep(0.033)
                         continue
 
                 await self._set_sensor_status("ready")
+
+                gyro = None
+                if self.use_gyro and gyro_files:
+                    try:
+                        raw = []
+                        for path in gyro_files:
+                            with open(path, "r") as gf:
+                                raw.append(float(gf.read().strip()) * gyro_scale)
+                        gyro = apply_matrix(matrix, raw)
+                    except (OSError, ValueError):
+                        gyro = None
 
                 now = time.monotonic()
                 dt = now - last_time
@@ -374,23 +437,15 @@ class Plugin:
                         decky.logger.info(f"[Deckamine] Calibration complete: X={avg[0]:.0f}, Y={avg[1]:.0f}, Z={avg[2]:.0f}")
                         await decky.emit("deckamine_calibrated", {"status": "ok", "x": avg[0], "y": avg[1]})
 
-                offset_x, offset_y = self._compute_offsets(sample, dt, auto_scale=not is_iio)
+                offset_x, offset_y = self._compute_offsets(sample, dt, auto_scale=not is_iio, gyro=gyro)
                 if self.enabled:
-                    await decky.emit("deckamine_motion", {
-                        "x": round(offset_x, 2),
-                        "y": round(offset_y, 2),
-                        "raw_x": round(sample[0], 1),
-                        "raw_y": round(sample[1], 1),
-                        "active": True
-                    })
+                    payload = (round(offset_x, 1), round(offset_y, 1), True)
                 else:
-                    await decky.emit("deckamine_motion", {
-                        "x": 0.0,
-                        "y": 0.0,
-                        "raw_x": round(sample[0], 1),
-                        "raw_y": round(sample[1], 1),
-                        "active": False
-                    })
+                    payload = (0.0, 0.0, False)
+                if payload != last_payload:
+                    last_payload = payload
+                    await decky.emit("deckamine_motion", {"x": payload[0], "y": payload[1], "active": payload[2]})
+                idle_delay = 0.033 if (self.enabled or self.calibrating) else 0.5
 
                 last_sensor_error = None
 
@@ -415,14 +470,21 @@ class Plugin:
                         "message": error,
                     })
 
+                last_payload = None
                 await asyncio.sleep(0.5)
 
-            await asyncio.sleep(0.033)
+            await asyncio.sleep(idle_delay)
 
-    def _compute_offsets(self, sample, dt, auto_scale=False):
+    def _compute_offsets(self, sample, dt, auto_scale=False, gyro=None):
         linear = self.filter.update(sample, dt, auto_scale)
         # Screen Y points down while the sensor frame's Y points up.
         ax, ay = linear[0], -linear[1]
+        if gyro is not None:
+            norm = math.sqrt(sum(v * v for v in self.filter.gravity))
+            if norm > 1e-6:
+                yaw = sum(gyro[i] * self.filter.gravity[i] for i in range(3)) / norm
+                # Lateral acceleration in a turn is about speed * yaw rate; assume ~15 m/s.
+                ax -= yaw * GYRO_ASSUMED_SPEED / GRAVITY_MS2 * UNITS_PER_G
         val_x = soft_deadzone(ax, self.deadzone)
         val_y = soft_deadzone(ay, self.deadzone)
         if self.invert_x:
@@ -431,10 +493,13 @@ class Plugin:
             val_y = -val_y
         # Dots drift against the acceleration, like unrestrained objects in the cabin.
         gain = (self.sensitivity / 5.0) * (38.0 / 1000.0)
-        return (
-            MAX_OFFSET * math.tanh(-val_x * gain / MAX_OFFSET),
-            MAX_OFFSET * math.tanh(-val_y * gain / MAX_OFFSET),
-        )
+        return (self._shape(-val_x * gain), self._shape(-val_y * gain))
+
+    def _shape(self, value):
+        n = value / MAX_OFFSET
+        if self.nonlinear:
+            n = math.copysign(abs(n) ** 1.5, n)
+        return MAX_OFFSET * math.tanh(n)
 
     async def calibrate(self) -> bool:
         if not self.running or self.sensor_info is None:
