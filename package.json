@@ -1,6 +1,10 @@
 {
   "name": "deckamine",
   "version": "1.2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/elyarim/Deckamine.git"
+  },
   "description": "Vehicle Motion Cues for SteamOS / ROG Ally to alleviate motion sickness while gaming in moving vehicles.",
   "author": "ElYarim",
   "license": "BSD-3-Clause",
