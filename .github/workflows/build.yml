@@ -2,8 +2,13 @@ name: Build and Release Plugin
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -34,6 +39,27 @@ jobs:
 
       - name: Install Dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Verify Version Sync
+        run: |
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const plugin = JSON.parse(fs.readFileSync("plugin.json", "utf8"));
+            if (pkg.version !== plugin.version) {
+              console.error(`Version mismatch: package.json (${pkg.version}) != plugin.json (${plugin.version})`);
+              process.exit(1);
+            }
+            const ref = process.env.GITHUB_REF || "";
+            if (ref.startsWith("refs/tags/v")) {
+              const tagVersion = ref.slice("refs/tags/v".length);
+              if (tagVersion !== pkg.version) {
+                console.error(`Tag mismatch: tag (${tagVersion}) != package.json (${pkg.version})`);
+                process.exit(1);
+              }
+            }
+            console.log(`Version sync OK: ${pkg.version}`);
+          '
 
       - name: Test Backend
         run: pnpm test
