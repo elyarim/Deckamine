@@ -21,7 +21,7 @@ decky_stub.emit = _emit
 sys.modules["decky"] = decky_stub
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from main import IDENTITY_MATRIX, UNITS_PER_G, Plugin, parse_mount_matrix
+from main import DECK_IMU_ON, IDENTITY_MATRIX, UNITS_PER_G, Plugin, parse_mount_matrix
 
 
 class PluginSettingsTests(unittest.TestCase):
@@ -138,6 +138,31 @@ class MotionPhysicsTests(unittest.TestCase):
         self.assertEqual(Plugin.parse_deck_imu_report(bytes(report)), (100.0, 300.0, -200.0))
         self.assertIsNone(Plugin.parse_deck_imu_report(b"\x00" * 64))
         self.assertIsNone(Plugin.parse_deck_imu_report(b"\x01"))
+
+    def test_deck_imu_is_switched_on_only_when_off_and_needed(self):
+        off = bytes([1, 0, 9]).ljust(64, b"\0")
+        live = bytearray(off)
+        live[24] = 100
+        fcntl_stub = mock.Mock()
+        self.plugin.hidraw_fds = [7]
+
+        def read(report):
+            with mock.patch("main.os.read", side_effect=[report, BlockingIOError]), \
+                    mock.patch.dict(sys.modules, {"fcntl": fcntl_stub}):
+                return self.plugin._read_deck_imu()
+
+        self.plugin.enabled = False
+        self.assertIsNone(read(off))
+        fcntl_stub.ioctl.assert_not_called()
+
+        self.plugin.enabled = True
+        self.assertEqual(read(bytes(live)), (100.0, 0.0, 0.0))
+        fcntl_stub.ioctl.assert_not_called()
+
+        self.assertIsNone(read(off))
+        self.assertIsNone(read(off))
+        fcntl_stub.ioctl.assert_called_once_with(7, 0xC0414806, DECK_IMU_ON)
+
     def test_resting_and_tilting_slowly_do_not_move_dots(self):
         self.assertEqual(self.run_samples(self.GRAVITY, 2), (0.0, 0.0))
         for step in range(60):

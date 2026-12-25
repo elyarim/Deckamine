@@ -13,6 +13,13 @@ DECK_REPORT_SIZE = 64
 DECK_STATE_REPORT_TYPE = 0x09
 # Accelerometer offset in the Deck state report (same layout as the kernel hid-steam driver).
 DECK_ACCEL_OFFSET = 24
+# Accelerometer, gyro and orientation fields; all zero while the controller's IMU is switched off.
+DECK_IMU_BLOCK = slice(24, 44)
+# Feature report: ID_SET_SETTINGS_VALUES, length, SETTING_IMU_MODE, raw accel | raw gyro
+# (same command the kernel hid-steam driver uses).
+DECK_IMU_ON = bytes([0x00, 0x87, 0x03, 0x30, 0x18, 0x00]).ljust(DECK_REPORT_SIZE + 1, b"\0")
+HIDIOCSFEATURE = 0xC0004806 | (len(DECK_IMU_ON) << 16)
+DECK_IMU_RETRY_SECONDS = 1.0
 
 GRAVITY_MS2 = 9.80665
 # Internal acceleration unit: 1/4096 g, so the slider ranges are device independent.
@@ -113,6 +120,7 @@ class Plugin:
         self.task = None
         self.evdev_fd = -1
         self.hidraw_fds = []
+        self.last_imu_enable = None
         
         self.enabled = False
         self.sensitivity = 5.0
@@ -229,7 +237,7 @@ class Plugin:
     def _open_hidraw(self):
         for path in self.sensor_info["paths"]:
             try:
-                self.hidraw_fds.append(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+                self.hidraw_fds.append(os.open(path, os.O_RDWR | os.O_NONBLOCK))
             except OSError as e:
                 decky.logger.error(f"[Deckamine] Error opening hidraw {path}: {e}")
         if not self.hidraw_fds:
@@ -253,9 +261,25 @@ class Plugin:
                 except BlockingIOError:
                     break
                 frame = self.parse_deck_imu_report(data)
-                if frame is not None:
+                if frame is None:
+                    continue
+                if any(data[DECK_IMU_BLOCK]):
                     latest = frame
+                else:
+                    self._enable_deck_imu(fd)
         return latest
+
+    def _enable_deck_imu(self, fd):
+        # The IMU can be off in games whose Steam Input layout does not use the gyro.
+        if not (self.enabled or self.calibrating):
+            return
+        now = time.monotonic()
+        if self.last_imu_enable is not None and now - self.last_imu_enable < DECK_IMU_RETRY_SECONDS:
+            return
+        self.last_imu_enable = now
+        import fcntl  # Linux only; imported here so the tests also run elsewhere
+        fcntl.ioctl(fd, HIDIOCSFEATURE, DECK_IMU_ON)
+        decky.logger.info("[Deckamine] Steam Deck IMU was off; switched it on")
 
     async def _main(self):
         self.loop = asyncio.get_event_loop()
